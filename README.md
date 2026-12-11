@@ -1,9 +1,10 @@
 # annkemqtt
 
-The house's Annke cameras over MQTT, and back. For now, one thing: their **alarm**. A camera with a speaker (here, wide) sounds one
-of its alarm sounds — a siren, a spoken warning, a prompt tone (a tinkle) — on request, as the Test button in the camera's web page and app
-does. Each camera's state is published, retained: whether it's online, its model, and the sounds it has, labelled. And beside
-it, `annkeconf` keeps the cameras' settings: a snapshot of each camera's whenever they change.
+The house's Annke cameras over MQTT, and back. For now, two things: their **alarm** and their **light**. A camera with a speaker
+(here, wide) sounds one of its alarm sounds — a siren, a spoken warning, a prompt tone (a tinkle) — on request, as the Test button in
+the camera's web page and app does. A camera with a white light (wide, front) has it on for a while, then put back as it was. Each
+camera's state is published, retained: whether it's online, its model, its light, and the sounds it has, labelled. And beside it,
+`annkeconf` keeps the cameras' settings: a snapshot of each camera's whenever they change.
 
 One of four tools for a house's Annke cameras: three keep an archive of their clips, each working on what the one before
 left, and one drives the cameras themselves:
@@ -13,7 +14,7 @@ left, and one drives the cameras themselves:
 | [annkepull](https://github.com/matthewgream/annkepull) | fetches the event clips from the cameras' SD cards into the archive, every 2 hours by day, 4 by night |
 | [annkescan](https://github.com/matthewgream/annkescan) | flags the people, animals and vehicles in each clip, with reports to MQTT; and vehicles at the wide camera, as its stills come; and, once they are old, removes the clips with nothing in them (annkeprune) |
 | [annkeserv](https://github.com/matthewgream/annkeserv) | browses the archive over HTTP, with what annkescan found |
-| **annkemqtt** | the cameras over MQTT, and back: their alarm (a siren, spoken warnings, a prompt tone) sounded on request, for the house console; and keeps each camera's settings, a snapshot when they change (annkeconf) |
+| **annkemqtt** | the cameras over MQTT, and back: their alarm (a siren, spoken warnings, a prompt tone) sounded, and their white light on for a while, on request, for the house console; and keeps each camera's settings, a snapshot when they change (annkeconf) |
 
 The archive's three share nothing but its files (`<archive>/<camera>/<YYYYMMDD>/recording_<...>.mp4`, with annkescan's
 `.json` and `.jpg` beside each clip), and annkemqtt nothing but the cameras, so each runs on its own.
@@ -27,11 +28,31 @@ The cameras run Hikvision's firmware, so this is over ISAPI, with digest auth (t
 process list):
 
 1. at start, every `refresh` seconds on the clock (by default 00:00 and 12:00 UTC), and on request, each camera is read: its model
-   and firmware (`/ISAPI/System/deviceInfo`), and, if it has a speaker, its sounds and the one it sounds on its own events
+   and firmware (`/ISAPI/System/deviceInfo`), its light (`/ISAPI/Image/channels/1/supplementLight/capabilities`: its modes, and the
+   one it's in), and, if it has a speaker, its sounds and the one it sounds on its own events
    (`/ISAPI/Event/triggers/notifications/AudioAlarm/capabilities`, `…/AudioAlarm`); published retained, and the status said again;
 2. an alarm request sounds a sound: `PUT /ISAPI/Event/triggers/notifications/AudioAlarm/<sound>/test?format=json`, no body — the
    call the Test button makes (found in the camera's web page). The number picks the sound, whichever the camera's own is, and the
-   camera's settings aren't touched. One request at a time per camera.
+   camera's settings aren't touched;
+3. a light request sets the camera's light mode, `/ISAPI/Image/channels/1/supplementLight` (read, its mode changed, put back), to
+   `colorVuWhiteLight`, and after its minutes back to the mode it was in. One request at a time per camera.
+
+## The light
+
+The cameras have no switch for their light: no trigger like the alarm's Test, no outputs; there's only its **mode** at night —
+`irLight` (here, wide's and front's), `colorVuWhiteLight` (white, all night), `eventIntelligence` (white on motion), `close`. So a
+light request changes the mode, for its minutes, and then puts it back; it lights only when the camera is in its night (its
+day/night switch), and the white is as bright as the camera's own setting for it. Tried on wide, 2026-12-11.
+
+A setting left changed would leave the light on all night, so the bridge makes sure it's put back:
+
+- each light on is kept in a state file (`state`, `/var/lib/annkemqtt/lights.json`): after a crash or a reboot, the bridge puts it
+  back when it starts (or at its time, if that's still to come);
+- when the bridge stops, it puts each light back first (`KillMode=mixed`: its curls left to finish);
+- a camera that can't be reached at its time is tried again each minute, until it is;
+- and a light whose mode was changed meanwhile (in the app, the web page) — not white any more — is left as it is.
+
+The camera's settings snapshots (annkeconf, every 2 hours) may catch a light on: one snapshot white, the next one back.
 
 ## Sounds
 
@@ -66,12 +87,15 @@ The camera also takes one uploaded sound of its own (custom, up to 256 KB); not 
 
 ```
 annke/cameras/wide   {"camera":"wide","host":"webcam-wide.local","online":true,"model":"I91ET","firmware":"V5.8.10 build 250429",
+                      "light":{"white":true,"mode":"colorVuWhiteLight","on":{"since":…,"until":…,"restore":"irLight"}},
                       "alarm":{"sounds":[{"id":1,"label":"siren","name":"Siren","type":"warning"},…],"sound":1,"times":5},"ts":…}
-annke/cameras/front  {"camera":"front",…,"online":true,"model":"C800-I91DM",…,"alarm":null,"ts":…}             no speaker
-annke/cameras/side   {"camera":"side",…,"online":false,"error":"…","ts":…}                                       can't be read
+annke/cameras/front  {"camera":"front",…,"online":true,"model":"I91DM",…,"light":{"white":true,"mode":"irLight","on":null},"alarm":null,"ts":…}
+annke/cameras/side   {"camera":"side",…,"online":true,"model":"I91BL",…,"light":{"white":false,"mode":"close","on":null},"alarm":null,"ts":…}
 ```
 
-`alarm.sound` is the one the camera sounds on its own events (`"custom"`: an uploaded one), `alarm.times` how many times it does.
+`light.white`: whether it has a white light; `light.mode` its mode now; `light.on`, a light of ours on: since, until, and the mode it
+goes back to (null: none). `alarm.sound` is the one the camera sounds on its own events (`"custom"`: an uploaded one), `alarm.times`
+how many times it does; `alarm` null: no speaker. A camera that can't be read: `"online":false,"error":"…"`.
 
 Requests, the huustool protocol: `{"id":…,"op":…,…}` on `annke/request`, answered on `annke/response` with the same `id`:
 
@@ -79,23 +103,33 @@ Requests, the huustool protocol: `{"id":…,"op":…,…}` on `annke/request`, a
 mosquitto_pub -t annke/request -m '{"id":"a1","op":"alarm","camera":"wide","sound":"siren"}'
 mosquitto_pub -t annke/request -m '{"id":"a2","op":"alarm","sound":2}'            the camera with a speaker (there's one)
 mosquitto_pub -t annke/request -m '{"id":"a3","op":"alarm"}'                      and its own sound
+mosquitto_pub -t annke/request -m '{"id":"l1","op":"light","camera":"wide","minutes":5}'   white for 5 minutes
+mosquitto_pub -t annke/request -m '{"id":"l2","op":"light","camera":"wide","on":false}'   put back now
 mosquitto_pub -t annke/request -m '{"id":"r1","op":"refresh"}'                    each camera read afresh, and published
 
 annke/response  {"id":"a1","op":"alarm","ok":true,"result":{"camera":"wide","sound":{"id":1,"label":"siren","name":"Siren"},"ts":…},"ts":…}
 annke/response  {"id":"a2","op":"alarm","ok":false,"error":"no sound 'x' on wide (1 siren, 2 restricted_area, …)","ts":…}
+annke/response  {"id":"l1","op":"light","ok":true,"result":{"camera":"wide","on":true,"until":…,"restore":"irLight","ts":…},"ts":…}
+annke/response  {"id":"l2","op":"light","ok":true,"result":{"camera":"wide","on":false,"mode":"irLight","ts":…},"ts":…}
 ```
 
 `sound` is an id, a label, or the camera's name for it (whole, or a word in only one: `"beep"`); left out, the camera's own.
-`camera` left out: the one camera with a speaker. And `ping` (the bridge, its cameras), `describe` (its ops). Each alarm is logged.
+`camera` left out: the one camera with a speaker. For a light, `minutes` 1 to 120 (left out, 10; asked again while it's on, its
+minutes from then), `on` left out: true; `camera` left out: the one camera with a white light — here there are two, so it's
+named. A light already white by the camera's own setting is left as it is (and not put back). And `ping` (the bridge, its cameras),
+`describe` (its ops). Each alarm and light is logged.
 
-`requests=read` refuses the alarm (the bridge still answers ping, describe and refresh); `requests=none` takes no requests.
+`requests=read` refuses the alarm and the light (the bridge still answers ping, describe and refresh); `requests=none` takes no
+requests.
 
 On the command line, through huustool (`huustool annke …`) or on its own (`./annke.js …`):
 
     annke                         the bridge, and each camera
-    annke state                   each camera, and its alarm
+    annke state                   each camera, its light and its alarm
     annke sounds [camera]         its sounds: id, label, type, the camera's name
     annke alarm [camera] [sound]  sound it
+    annke light [camera] [on|off] [minutes]
+                                  its white light on for its minutes (10), then put back; off: put back now
 
 ## annkeconf: the cameras' configurations
 
@@ -152,7 +186,8 @@ A `key=value` config file (`--config <file>`, default `annkemqtt.cfg`); each key
 | `mqtt-username`, `mqtt-password` | | the broker's login, if it has one |
 | `camera-<name>` | | each camera: its host (name or address) |
 | `username`, `password` | | the cameras' login (an ISAPI user) |
-| `requests` | `all` | `all`: every op; `read`: the alarm refused; `none`: no requests taken |
+| `requests` | `all` | `all`: every op; `read`: the alarm and the light refused; `none`: no requests taken |
+| `state` | `/var/lib/annkemqtt/lights.json` | each light on, kept so it's put back after a crash too (empty: not kept) |
 | `configs` | `/opt/annkemqtt/configs` | annkeconf: where the snapshots are kept |
 | `refresh` | `43200` | seconds between the cameras read afresh and the status said again (on the clock; min 60) |
 | `debug` | `false` | log each camera at each read, and every request |

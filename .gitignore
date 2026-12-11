@@ -1,3 +1,5 @@
 node_modules/
 # a host config holds the cameras' login: never committed
 annkemqtt.*.cfg
+# annkeconf's snapshots of the cameras' configurations: their network, cloud, FTP and mail settings, user names
+configs/

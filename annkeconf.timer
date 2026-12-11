@@ -1,0 +1,11 @@
+[Unit]
+Description=annkeconf - the Annke cameras' configurations, every 2 hours
+
+[Timer]
+# on the half hour, between annkepull's pulls (on the hour, by day)
+OnCalendar=*-*-* 00/2:30
+RandomizedDelaySec=5m
+Persistent=true
+
+[Install]
+WantedBy=timers.target

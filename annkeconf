@@ -1,0 +1,196 @@
+#!/usr/bin/env node
+//
+// annkeconf -- keep the Annke cameras' configurations. Each camera's settings are read over ISAPI, one XML file a page,
+// and saved as a dated snapshot whenever they differ from the last one:
+//
+//     <configs>/<camera>/<YYYYMMDD-HHMMSS>/<page>.xml      (page: its ISAPI path, / as -)    <configs>/<camera>/latest
+//
+// so a change - made in the app, the web UI, or by a reset - can be seen (diff -r two snapshots) and undone (PUT the page
+// back to the camera). A page a camera doesn't answer (403, 404, 500: not on its model or firmware) is left out. Values
+// that change by themselves (its clock, the card's free space) are kept in the files but not compared.
+//
+// Not the camera's own backup (/ISAPI/System/configurationData): its export wants a secret key, in a form this firmware
+// (V5.7.1) doesn't document - it answers cfgFileSecretKeyError.
+//
+// The files hold the cameras' network, cloud (EZVIZ), FTP and mail settings and their user names: they stay on this host,
+// 700/600, and out of git.
+//
+// Run by its own timer (annkeconf.timer, every 2 hours), and by hand: make configs. Part of annkemqtt (the cameras over MQTT,
+// and back): the tool that keeps the cameras' settings sits beside the one that changes them. It was annkepull's until
+// 2026-12-11 (run before each pull), which is where its snapshots up to then were made.
+//
+// Config: annkemqtt's, /etc/default/annkemqtt: camera-<name>=<host> (each camera), username, password; configs=<dir> (default
+// /opt/annkemqtt/configs).   Usage: annkeconf [config]
+
+'use strict';
+const fs = require('fs');
+const path = require('path');
+const { spawn } = require('child_process');
+
+// ------------------------------------------------------------------------------------------ config
+
+const args = process.argv.slice(2);
+const CFG_FILE = args.find((a) => !a.startsWith('--')) || '/etc/default/annkemqtt';
+const cfg = {};
+try {
+    for (const line of fs.readFileSync(CFG_FILE, 'utf8').split('\n')) {
+        const m = /^\s*([a-z][a-z0-9-]*)\s*=\s*(.*?)\s*$/.exec(line);
+        if (m) cfg[m[1]] = m[2];
+    }
+} catch (e) {
+    console.error(`annkeconf: ${CFG_FILE}: ${e.message}`);
+    process.exit(1);
+}
+
+const CAMERAS = Object.entries(cfg)
+    .filter(([k, v]) => k.startsWith('camera-') && v)
+    .map(([k, v]) => ({ name: k.slice('camera-'.length), host: v }));
+const CONFIGS = cfg['configs'] || '/opt/annkemqtt/configs';
+const USERNAME = cfg['username'] || 'admin';
+const PASSWORD = cfg['password'] || '';
+
+if (!CAMERAS.length) {
+    console.error(`annkeconf: ${CFG_FILE}: no camera-<name>=<host> entries`);
+    process.exit(1);
+}
+
+// the settings pages: the device, its network and access, video and image, events and what they trigger, recording
+const PAGES = [
+    'System/deviceInfo',
+    'System/time',
+    'System/time/ntpServers',
+    'System/Network/interfaces',
+    'System/Network/DDNS',
+    'System/Network/UPnP',
+    'System/Network/Integrate',
+    'System/Network/EZVIZ',
+    'System/Network/ftp',
+    'System/Network/mailing',
+    'Security/users',
+    'Security/adminAccesses',
+    'System/Video/inputs/channels/1',
+    'System/Video/inputs/channels/1/motionDetection',
+    'System/Video/inputs/channels/1/tamperDetection',
+    'System/Video/inputs/channels/1/privacyMask',
+    'System/Video/inputs/channels/1/overlays',
+    'Image/channels/1',
+    'Streaming/channels',
+    'System/Audio/channels',
+    'Event/triggers', // all of them - some firmware answers 500, so the main ones on their own too
+    'Event/triggers/VMD-1',
+    'Event/triggers/tamperdetection-1',
+    'Event/schedules/motionDetections/VMD_video1',
+    'Event/schedules/tamperDetections/TamperDetection_video1',
+    'Event/notification/httpHosts',
+    'ContentMgmt/record/tracks',
+    'ContentMgmt/Storage',
+    'ContentMgmt/Storage/quota',
+];
+// values that change by themselves: not compared
+const VOLATILE = ['localTime', 'freeSpace', 'freeVideoQuota', 'freePictureQuota'];
+
+// ------------------------------------------------------------------------------------------ log
+
+const log = (...a) => console.log(...a); // journald stamps it
+const pad = (n) => String(n).padStart(2, '0');
+const stamp = (d) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+
+// ------------------------------------------------------------------------------------------ camera
+
+function run(cmd, argv, input, timeoutMs) {
+    return new Promise((resolve, reject) => {
+        const child = spawn(cmd, argv, { timeout: timeoutMs });
+        let out = '',
+            err = '';
+        child.stdout.setEncoding('utf8').on('data', (d) => (out += d));
+        child.stderr.setEncoding('utf8').on('data', (d) => (err += d));
+        child.on('error', reject);
+        child.on('close', (code, signal) => (code === 0 ? resolve(out) : reject(new Error(err.trim().split('\n').pop() || `${cmd} exited ${code ?? signal}`))));
+        child.stdin.end(input || '');
+    });
+}
+
+// curl takes the credentials on stdin (-K -) so they never show in the process list
+const CURL_AUTH = `user = "${`${USERNAME}:${PASSWORD}`.replace(/[\\"]/g, '\\$&')}"\n`;
+const isapi = (host, page) =>
+    run('curl', ['-sS', '--fail', '--digest', '-K', '-', '--connect-timeout', '10', '-m', '30', `http://${host}/ISAPI/${page}`], CURL_AUTH, 45 * 1000);
+
+const fileOf = (page) => `${page.replace(/\//g, '-')}.xml`;
+const compared = (xml) => VOLATILE.reduce((x, t) => x.replace(new RegExp(`<${t}>[^<]*</${t}>`, 'g'), `<${t}/>`), xml.replace(/\r/g, ''));
+
+function readSnapshot(dir) {
+    const files = {};
+    try {
+        for (const f of fs.readdirSync(dir)) if (f.endsWith('.xml')) files[f] = fs.readFileSync(path.join(dir, f), 'utf8');
+    } catch {
+        return null;
+    }
+    return files;
+}
+
+async function keepCamera(cam) {
+    const files = {},
+        missing = [];
+    for (const page of PAGES) {
+        try {
+            const xml = await isapi(cam.host, page);
+            if (xml.includes('<')) files[fileOf(page)] = xml;
+            else missing.push(page);
+        } catch (e) {
+            if (/\((6|7|28)\)/.test(e.message)) throw new Error(`${cam.host}: ${e.message}`); // not there at all: no name, no connection, no answer
+            missing.push(page);
+        }
+    }
+    if (!Object.keys(files).length) throw new Error(`${cam.host}: no page answered`);
+
+    const dir = path.join(CONFIGS, cam.name),
+        latest = path.join(dir, 'latest');
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    let was = null,
+        wasName = null;
+    try {
+        wasName = fs.readlinkSync(latest);
+        was = readSnapshot(path.join(dir, wasName));
+    } catch {
+        // none yet
+    }
+    const changed = was
+        ? [...new Set([...Object.keys(files), ...Object.keys(was)])]
+              .filter((f) => (files[f] === undefined) !== (was[f] === undefined) || (files[f] !== undefined && compared(files[f]) !== compared(was[f])))
+              .sort()
+        : null;
+    if (changed && !changed.length) {
+        log(`${cam.name}: unchanged since ${wasName} (${Object.keys(files).length} pages)`);
+        return;
+    }
+
+    const name = stamp(new Date()),
+        into = path.join(dir, name);
+    fs.mkdirSync(into, { mode: 0o700 });
+    for (const [f, xml] of Object.entries(files)) fs.writeFileSync(path.join(into, f), xml, { mode: 0o600 });
+    const tmp = path.join(dir, '.latest');
+    fs.rmSync(tmp, { force: true });
+    fs.symlinkSync(name, tmp);
+    fs.renameSync(tmp, latest);
+    log(
+        `${cam.name}: saved ${name}: ${Object.keys(files).length} pages` +
+            (changed ? `, changed since ${wasName}: ${changed.map((f) => f.replace(/\.xml$/, '')).join(', ')}` : ' (the first)') +
+            (missing.length ? `; not answered: ${missing.length}` : '')
+    );
+}
+
+// ------------------------------------------------------------------------------------------ main
+
+(async () => {
+    log(`annkeconf: ${CAMERAS.map((c) => `${c.name}=${c.host}`).join(' ')} -> ${CONFIGS}`);
+    fs.mkdirSync(CONFIGS, { recursive: true, mode: 0o700 });
+    const results = await Promise.allSettled(CAMERAS.map(keepCamera));
+    let failed = 0;
+    results.forEach((r, i) => {
+        if (r.status === 'rejected') {
+            failed++;
+            log(`${CAMERAS[i].name}: FAILED: ${r.reason.message}`);
+        }
+    });
+    process.exit(failed ? 1 : 0);
+})();

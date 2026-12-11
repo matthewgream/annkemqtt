@@ -1,0 +1,15 @@
+[Unit]
+Description=annkeconf - the Annke cameras' configurations, a snapshot of each that changed
+Documentation=file:/opt/annkemqtt/README.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/annkeconf /etc/default/annkemqtt
+Nice=10
+IOSchedulingClass=idle
+PrivateTmp=yes
+NoNewPrivileges=yes
+StandardOutput=journal
+StandardError=journal

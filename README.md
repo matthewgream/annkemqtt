@@ -2,17 +2,18 @@
 
 The house's Annke cameras over MQTT, and back. For now, one thing: their **alarm**. A camera with a speaker (here, wide) sounds one
 of its alarm sounds — a siren, a spoken warning, a prompt tone (a tinkle) — on request, as the Test button in the camera's web page and app
-does. Each camera's state is published, retained: whether it's online, its model, and the sounds it has, labelled.
+does. Each camera's state is published, retained: whether it's online, its model, and the sounds it has, labelled. And beside
+it, `annkeconf` keeps the cameras' settings: a snapshot of each camera's whenever they change.
 
 One of four tools for a house's Annke cameras: three keep an archive of their clips, each working on what the one before
 left, and one drives the cameras themselves:
 
 | | |
 |---|---|
-| [annkepull](https://github.com/matthewgream/annkepull) | fetches the event clips from the cameras' SD cards into the archive, every 2 hours by day, 4 by night; and keeps each camera's settings, a snapshot when they change (annkeconf) |
+| [annkepull](https://github.com/matthewgream/annkepull) | fetches the event clips from the cameras' SD cards into the archive, every 2 hours by day, 4 by night |
 | [annkescan](https://github.com/matthewgream/annkescan) | flags the people, animals and vehicles in each clip, with reports to MQTT; and vehicles at the wide camera, as its stills come; and, once they are old, removes the clips with nothing in them (annkeprune) |
 | [annkeserv](https://github.com/matthewgream/annkeserv) | browses the archive over HTTP, with what annkescan found |
-| **annkemqtt** | the cameras over MQTT, and back: their alarm (a siren, spoken warnings, a prompt tone) sounded on request, for the house console |
+| **annkemqtt** | the cameras over MQTT, and back: their alarm (a siren, spoken warnings, a prompt tone) sounded on request, for the house console; and keeps each camera's settings, a snapshot when they change (annkeconf) |
 
 The archive's three share nothing but its files (`<archive>/<camera>/<YYYYMMDD>/recording_<...>.mp4`, with annkescan's
 `.json` and `.jpg` beside each clip), and annkemqtt nothing but the cameras, so each runs on its own.
@@ -96,9 +97,33 @@ On the command line, through huustool (`huustool annke …`) or on its own (`./a
     annke sounds [camera]         its sounds: id, label, type, the camera's name
     annke alarm [camera] [sound]  sound it
 
+## annkeconf: the cameras' configurations
+
+`annkeconf` keeps each camera's settings: every settings page it answers over ISAPI (the device, its network and access, video
+and image, motion and tamper detection, what events trigger, the recording schedule, the card), one XML file a page, saved as
+a dated snapshot whenever any of them differs from the last one:
+
+    <configs>/<camera>/<YYYYMMDD-HHMMSS>/<page>.xml     (page: its ISAPI path, / as -)
+    <configs>/<camera>/latest -> the newest
+
+So a change -- made in the app, the web UI, by a reset, or from here -- can be found (`diff -r` two snapshots) and undone (PUT
+the page back to `/ISAPI/<page>`). It runs every 2 hours (`annkeconf.timer`, on the half hour), and on demand with
+`make configs`. Values that change by themselves (the clock, the card's free space) are kept but not compared; a page a
+camera doesn't answer (403/404/500: not on its model) is left out.
+
+It uses annkemqtt's config: every `camera-<name>`, the login, and `configs=<dir>` (default `/opt/annkemqtt/configs`). The
+snapshots hold the cameras' network, cloud, FTP and mail settings and user names, so they are kept 700/600 and out of git.
+It was annkepull's until 2026-12-11, run before each pull; it moved here to sit beside what changes the cameras' settings.
+
+The camera's own backup file (`/ISAPI/System/configurationData`) isn't taken: its export wants a secret key in a form this
+firmware (V5.7.1) doesn't document, and answers `cfgFileSecretKeyError`.
+
+Why: on 2026-11-26 a settings change from the app left side's motion-detection area empty (its `gridMap` all zeros), and the
+camera recorded nothing for ten days with every setting looking right.
+
 ## Build and install
 
-Node 22 or newer and npm (the one dependency is `mqtt`), and curl.
+Node 22 or newer and npm (the one dependency is `mqtt`), and curl. annkeconf needs node and curl alone.
 
     make                    # npm ci
     make test               # run against the local .cfg, with debug
@@ -111,7 +136,9 @@ Node 22 or newer and npm (the one dependency is `mqtt`), and curl.
     make install            # config  -> /etc/default/annkemqtt (mode 600)
                             # unit    -> annkemqtt.service (enabled, restarted), running from this directory
                             # tool    -> /usr/local/lib/huustool/annke.js (huustool's)
+                            # annkeconf -> /usr/local/bin/annkeconf, annkeconf.timer (every 2 hours)
     make restart
+    make configs            # the cameras' configurations now: a snapshot of each that changed
 
 ## Configuration
 
@@ -126,6 +153,7 @@ A `key=value` config file (`--config <file>`, default `annkemqtt.cfg`); each key
 | `camera-<name>` | | each camera: its host (name or address) |
 | `username`, `password` | | the cameras' login (an ISAPI user) |
 | `requests` | `all` | `all`: every op; `read`: the alarm refused; `none`: no requests taken |
+| `configs` | `/opt/annkemqtt/configs` | annkeconf: where the snapshots are kept |
 | `refresh` | `43200` | seconds between the cameras read afresh and the status said again (on the clock; min 60) |
 | `debug` | `false` | log each camera at each read, and every request |
 

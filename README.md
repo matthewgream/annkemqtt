@@ -29,7 +29,7 @@ convention and the house's request protocol, huustool's.
 The cameras run Hikvision's firmware, so this is over ISAPI, with digest auth (through curl: the login on its stdin, never in the
 process list):
 
-1. at start, every `refresh` seconds on the clock (by default 00:00 and 12:00 UTC), and on request, each camera is read: its model
+1. at start, every `refresh` seconds on the clock (by default 00:00, 06:00, 12:00 and 18:00 UTC), and on request, each camera is read: its model
    and firmware (`/ISAPI/System/deviceInfo`), its light (`/ISAPI/Image/channels/1/supplementLight/capabilities`: its modes, and the
    one it's in), its card (`/ISAPI/ContentMgmt/Storage`: there, its status, its space), and, if it has a speaker, its sounds and the one it sounds on its own events
    (`/ISAPI/Event/triggers/notifications/AudioAlarm/capabilities`, `…/AudioAlarm`); published retained, and the status said again;
@@ -209,7 +209,7 @@ A `key=value` config file (`--config <file>`, default `annkemqtt.cfg`); each key
 | `requests` | `all` | `all`: every op; `read`: the alarm, the light and a recording refused; `none`: no requests taken |
 | `state` | `/var/lib/annkemqtt/state.json` | each light and recording on, kept so it's undone after a crash too (empty: not kept) |
 | `configs` | `/opt/annkemqtt/configs` | annkeconf: where the snapshots are kept |
-| `refresh` | `43200` | seconds between the cameras read afresh and the status said again (on the clock; min 60) |
+| `refresh` | `21600` | seconds between the cameras read afresh and the status said again (on the clock; min 60) |
 | `debug` | `false` | log each camera at each read, and every request |
 
 ## License

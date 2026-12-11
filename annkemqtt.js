@@ -31,7 +31,7 @@
 //   mqtt-server=mqtt://localhost mqtt-client=annkemqtt mqtt-topic=annke (mqtt-username, mqtt-password: a broker's login, if it has one)
 //   camera-<name>=<host> (each camera), username=, password= (the cameras' login: their ISAPI user)
 //   requests=all|read|none (all: every op; read: the alarm, light and record refused; none: no requests taken)
-//   refresh=43200 (seconds: each camera read afresh, and the status said again, on the clock - UTC 00:00 and 12:00) debug=false
+//   refresh=21600 (seconds: each camera read afresh, and the status said again, on the clock - UTC 00:00, 06:00, 12:00, 18:00) debug=false
 //   state=/var/lib/annkemqtt/state.json (each light and recording on, kept so it's undone after a crash too; empty: not kept)
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
@@ -113,7 +113,7 @@ const TOPIC = config['mqtt-topic'] || 'annke';
 const USERNAME = config.username;
 const PASSWORD = config.password;
 const POLICY = config.requests || 'all';
-const REFRESH = Math.max(Number(config.refresh) || 43200, 60);
+const REFRESH = Math.max(Number(config.refresh) || 21600, 60);
 const STATE_FILE = config.state === undefined ? '/var/lib/annkemqtt/state.json' : config.state;
 const DEBUG = config.debug === 'true' || config.debug === '1';
 const CAMERAS = Object.entries(config)

@@ -11,13 +11,17 @@
 //   annke light [camera] [on|off] [minutes]
 //                                     its white light on, for its minutes (left out, 10), then put back as it was; off: put back now
 //                                     (the camera left out: the one with a white light, if there's one)
+//   annke record [camera] [on|off] [seconds]
+//                                     a recording to its card, for its seconds (left out, 60; 30 min at the most), then stopped; off:
+//                                     stopped now (the camera left out: the one with a card, if there's one)
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 'use strict';
 
 const PREFIX = 'annke';
 
-const clock = (ts) => new Date(ts * 1000).toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit' });
+const clock = (ts, seconds = false) =>
+    new Date(ts * 1000).toLocaleTimeString('sv-SE', { hour: '2-digit', minute: '2-digit', ...(seconds ? { second: '2-digit' } : {}) });
 
 // a camera's light, in words: "ir", "white (on until 17:05)", ...
 function lightText(light) {
@@ -37,9 +41,28 @@ async function status(ctx) {
         checks.push({
             what: c.camera,
             level: c.online ? 'ok' : 'bad',
-            text: `${c.online ? `online, ${c.model}, light: ${lightText(c.light)}, ${c.alarm ? `alarm: ${c.alarm.sounds.length} sounds` : 'no alarm'}` : `offline: ${c.error || '?'}`} (${ctx.fmt.since(c.ts)})`,
+            text: `${c.online ? `online, ${c.model}, light: ${lightText(c.light)}, ${cardText(c)}, ${c.alarm ? `alarm: ${c.alarm.sounds.length} sounds` : 'no alarm'}` : `offline: ${c.error || '?'}`} (${ctx.fmt.since(c.ts)})`,
         });
     return checks;
+}
+
+// a camera's card, and a recording of ours on: "card (5.5 of 117.8 GB free)", "recording until 17:05", "no card"
+function cardText(c) {
+    if (!c.card) return 'no card';
+    if (c.record?.on) return `recording until ${clock(c.record.on.until)}`;
+    const gb = (mb) => (mb / 1024).toFixed(1);
+    return `card ${c.card.status === 'ok' ? '' : `${c.card.status} `}(${gb(c.card.free)} of ${gb(c.card.capacity)} GB free)`;
+}
+
+// the words: [camera] [on|off] [a count], each in any order - for light and record
+function onOffArgs(words, names, key) {
+    const args = {};
+    for (const word of words)
+        if (names.includes(word)) args.camera = word;
+        else if (/^(on|off)$/i.test(word)) args.on = word.toLowerCase() === 'on';
+        else if (/^\d+$/.test(word)) args[key] = Number(word);
+        else throw new Error(`'${word}': a camera (${names.join(', ')}), on or off, or ${key}`);
+    return args;
 }
 
 // the words: [camera] [sound] - a camera named first if it's one of them, else the sound alone
@@ -59,7 +82,7 @@ module.exports = {
     status,
     commands: {
         state: {
-            help: 'each camera, its light and its alarm',
+            help: 'each camera, its light, its card and its alarm',
             run: cameras,
             show: (ctx, all) =>
                 ctx.table(
@@ -70,6 +93,7 @@ module.exports = {
                         { title: 'model' },
                         { title: 'firmware' },
                         { title: 'light' },
+                        { title: 'card' },
                         { title: 'alarm' },
                         { title: 'as of' },
                     ],
@@ -80,6 +104,7 @@ module.exports = {
                         c.model || '-',
                         c.firmware || '-',
                         c.light ? `${lightText(c.light)}${c.light.white ? '' : ', no white'}` : '-',
+                        cardText(c),
                         c.alarm ? `${c.alarm.sounds.length} sounds, its own ${c.alarm.sound} x${c.alarm.times}` : '-',
                         ctx.fmt.since(c.ts),
                     ])
@@ -120,12 +145,7 @@ module.exports = {
             write: true,
             run: async (ctx, words) => {
                 const names = (await cameras(ctx)).map((c) => c.camera);
-                const args = {};
-                for (const word of words)
-                    if (names.includes(word)) args.camera = word;
-                    else if (/^(on|off)$/i.test(word)) args.on = word.toLowerCase() === 'on';
-                    else if (/^\d+$/.test(word)) args.minutes = Number(word);
-                    else throw new Error(`'${word}': a camera (${names.join(', ')}), on or off, or minutes`);
+                const args = onOffArgs(words, names, 'minutes');
                 return ctx.request(PREFIX, 'light', args, { timeout: 40000 });
             },
             show: (ctx, r) =>
@@ -133,6 +153,21 @@ module.exports = {
                     r.on
                         ? `${r.camera}: white${r.until ? ` until ${clock(r.until)}, then back to ${r.restore}` : `: ${r.note || 'on'}`}`
                         : `${r.camera}: back to ${r.mode}`
+                ),
+        },
+        record: {
+            help: 'a recording to its card, for its seconds (left out, 60; 30 min at the most), then stopped; off: stopped now',
+            usage: '[camera] [on|off] [seconds]',
+            write: true,
+            run: async (ctx, words) => {
+                const names = (await cameras(ctx)).map((c) => c.camera);
+                return ctx.request(PREFIX, 'record', onOffArgs(words, names, 'seconds'), { timeout: 40000 });
+            },
+            show: (ctx, r) =>
+                ctx.print(
+                    r.on
+                        ? `${r.camera}: recording since ${clock(r.since, true)}, until ${clock(r.until, true)}`
+                        : `${r.camera}: stopped${r.seconds !== undefined ? `, after ${r.seconds}s` : `: ${r.note || ''}`}`
                 ),
         },
     },

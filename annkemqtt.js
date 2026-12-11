@@ -1,15 +1,17 @@
 #!/usr/bin/env node
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
-// annkemqtt: the Annke cameras over MQTT, and back - for now, their alarm and their light: a camera with a speaker (wide) sounds one of
-// its alarm sounds on request, as the camera's web page does with its Test button; and a camera with a white light (wide, front) has it on
-// for a while, then put back as it was. The cameras run Hikvision's firmware, so this is over ISAPI, with digest auth.
+// annkemqtt: the Annke cameras over MQTT, and back - for now, their alarm, their light and a recording: a camera with a speaker (wide)
+// sounds one of its alarm sounds on request, as the camera's web page does with its Test button; a camera with a white light (wide,
+// front) has it on for a while, then put back as it was; and a camera with a card (front, side) records to it for a while (30 min at
+// the most), as its events do, so annkepull fetches it. The cameras run Hikvision's firmware, so this is over ISAPI, with digest auth.
 //
 //   <topic>/status             retained: online / offline (its will) - and afresh each refresh, its beat
-//   <topic>/cameras/<name>     retained, each camera: {"camera","host","online","model","firmware","light","alarm","ts"} (and "error" when
-//                              it can't be read) - light: {"white","mode","on"}: whether it has a white light, its mode at night (irLight,
-//                              colorVuWhiteLight: white, close, ...) and, when it's one of ours on, {"since","until","restore"}; or null:
-//                              no light. alarm: {"sounds":[{"id","label","name","type"}],"sound":<id>,"times":<n>}, its sounds (type
+//   <topic>/cameras/<name>     retained, each camera: {"camera","host","online","model","firmware","light","card","record","alarm","ts"}
+//                              (and "error" when it can't be read) - light: {"white","mode","on"}: whether it has a white light, its mode
+//                              at night (irLight, colorVuWhiteLight: white, close, ...) and, when it's one of ours on,
+//                              {"since","until","restore"}; or null: no light. card: {"status","capacity","free"} (MB), or null: none.
+//                              record: {"on"}, a recording of ours, {"since","until"}, or null; or record null: it can't (no card). alarm: {"sounds":[{"id","label","name","type"}],"sound":<id>,"times":<n>}, its sounds (type
 //                              warning: Siren and spoken warnings, or prompt: a fixed tone - the app's Warning and Prompt) and the one it
 //                              sounds on its own events ("custom": one uploaded) and how many times; or null: no speaker. Read at start,
 //                              each refresh, and on request (refresh); and again as a light goes on and back
@@ -17,17 +19,20 @@
 //                              the camera's own; camera left out: the one with a speaker. It plays as the Test button plays it.
 //                              {"id":"…","op":"light","camera":"wide","on":true,"minutes":10} - its white light on, for its minutes (1 to
 //                              120, left out 10; again while it's on: from now), then its mode put back (unless changed since); "on":false,
-//                              put back now. A mode, not a switch: it lights only at the camera's night. And ping, describe, refresh (the
-//                              huustool protocol: /opt/huusmon/HUUSTOOL.md)
+//                              put back now. A mode, not a switch: it lights only at the camera's night.
+//                              {"id":"…","op":"record","camera":"front","on":true,"seconds":60} - a recording to its card, for its seconds
+//                              (1 to 1800, left out 60; again while it's on: from now, but 30 min at the most all told), then stopped;
+//                              "on":false, stopped now. And ping, describe, refresh (the huustool protocol: /opt/huusmon/HUUSTOOL.md)
 //   <topic>/response           {"id","op","ok":true,"result":{...},"ts"} or {"id","op","ok":false,"error","ts"} - alarm's result:
-//                              {"camera","sound":{"id","label","name"},"ts"}; light's: {"camera","on","until","restore"|"mode","ts"}
+//                              {"camera","sound":{"id","label","name"},"ts"}; light's: {"camera","on","until","restore"|"mode","ts"};
+//                              record's: {"camera","on","since","until"|"seconds","ts"}
 //
 // Settings: a key=value config file (--config <file>, default annkemqtt.cfg), each also a --key value flag:
 //   mqtt-server=mqtt://localhost mqtt-client=annkemqtt mqtt-topic=annke (mqtt-username, mqtt-password: a broker's login, if it has one)
 //   camera-<name>=<host> (each camera), username=, password= (the cameras' login: their ISAPI user)
-//   requests=all|read|none (all: every op; read: the alarm and light refused; none: no requests taken)
+//   requests=all|read|none (all: every op; read: the alarm, light and record refused; none: no requests taken)
 //   refresh=43200 (seconds: each camera read afresh, and the status said again, on the clock - UTC 00:00 and 12:00) debug=false
-//   state=/var/lib/annkemqtt/lights.json (each light on, kept so it's put back after a crash too; empty: not kept)
+//   state=/var/lib/annkemqtt/state.json (each light and recording on, kept so it's undone after a crash too; empty: not kept)
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 'use strict';
@@ -44,7 +49,11 @@ const LIGHT = '/ISAPI/Image/channels/1/supplementLight'; // its light at night: 
 const WHITE = 'colorVuWhiteLight';
 const LIGHT_MINUTES = 10; // a light's minutes, left out
 const LIGHT_MINUTES_MAX = 120;
-const LIGHT_RETRY = 60; // seconds, before a light put back that couldn't be is tried again
+const RECORD = '/ISAPI/ContentMgmt/record/control/manual'; // a manual recording, to the card: PUT <RECORD>/start|stop/tracks/<track>
+const RECORD_TRACK = 101; // channel 1's main stream: the track annkepull fetches clips from
+const RECORD_SECONDS = 60; // a recording's seconds, left out
+const RECORD_SECONDS_MAX = 1800; // and the most - asked again while it's on as well: a recording is never longer
+const BACK_RETRY = 60; // seconds, before a light or recording that couldn't be put back or stopped is tried again
 
 // each sound's label, by what the camera calls it (labelled by ear, on wide - an I91ET, 2026-12-11); one not here gets its name, as a label
 const LABELS = {
@@ -105,7 +114,7 @@ const USERNAME = config.username;
 const PASSWORD = config.password;
 const POLICY = config.requests || 'all';
 const REFRESH = Math.max(Number(config.refresh) || 43200, 60);
-const STATE_FILE = config.state === undefined ? '/var/lib/annkemqtt/lights.json' : config.state;
+const STATE_FILE = config.state === undefined ? '/var/lib/annkemqtt/state.json' : config.state;
 const DEBUG = config.debug === 'true' || config.debug === '1';
 const CAMERAS = Object.entries(config)
     .filter(([k, v]) => k.startsWith('camera-') && v)
@@ -202,7 +211,12 @@ async function cameraRead(cam) {
         state.light = null;
         const light = await isapi(cam.host, 'GET', `${LIGHT}/capabilities`);
         const modes = light.status === 200 ? /<supplementLightMode[^>]*opt="([^"]*)"[^>]*>([^<]*)</.exec(light.body) : null;
-        if (modes) state.light = { white: modes[1].split(',').includes(WHITE), mode: modes[2], on: litView(cam.name) };
+        if (modes) state.light = { white: modes[1].split(',').includes(WHITE), mode: modes[2], on: heldView('light', cam.name) };
+        // its card: one there, and working, it can record (and a recording of ours on)
+        const storage = await isapi(cam.host, 'GET', '/ISAPI/ContentMgmt/Storage');
+        const hdd = storage.status === 200 ? /<hdd(?: [^>]*)?>[\s\S]*?<\/hdd>/.exec(storage.body) : null;
+        state.card = hdd ? { status: tag(hdd[0], 'status'), capacity: Number(tag(hdd[0], 'capacity')), free: Number(tag(hdd[0], 'freeSpace')) } : null;
+        state.record = state.card?.status === 'ok' ? { on: heldView('record', cam.name) } : null;
         state.alarm = null;
         const cap = await isapi(cam.host, 'GET', '/ISAPI/Event/triggers/notifications/AudioAlarm/capabilities?format=json');
         const sounds = cap.status === 200 ? json(cap.body)?.AudioAlarmCap?.audioTypeListCap : null;
@@ -243,14 +257,14 @@ async function camerasRefresh(why) {
             cameras[cam.name] = state;
             if (state.online !== was.online || state.error !== was.error || DEBUG)
                 console.log(
-                    `camera ${cam.name}: ${state.online ? `online, ${state.model} ${state.firmware}, ${state.alarm ? `alarm: ${state.alarm.sounds.length} sounds (its own: ${state.alarm.sound}, ${state.alarm.times} times)` : 'no alarm'}, ${state.light ? `light: ${state.light.mode}${state.light.white ? ' (has white)' : ''}` : 'no light'}` : `offline: ${state.error}`} (${why})`
+                    `camera ${cam.name}: ${state.online ? `online, ${state.model} ${state.firmware}, ${state.alarm ? `alarm: ${state.alarm.sounds.length} sounds (its own: ${state.alarm.sound}, ${state.alarm.times} times)` : 'no alarm'}, ${state.light ? `light: ${state.light.mode}${state.light.white ? ' (has white)' : ''}` : 'no light'}, ${state.card ? `card: ${state.card.status}, ${state.card.free} of ${state.card.capacity} MB free` : 'no card'}` : `offline: ${state.error}`} (${why})`
                 );
             publish(`cameras/${cam.name}`, state, true);
         })
     );
 }
 
-// a camera's own work, one at a time: a request, or a light put back
+// a camera's own work, one at a time: a request, or a light put back, a recording stopped
 function serial(name, work) {
     const run = (busy[name] || Promise.resolve()).catch(() => {}).then(work);
     busy[name] = run;
@@ -258,40 +272,106 @@ function serial(name, work) {
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
-// the lights: a camera's white light, on for a while and then put back to the mode it was in (its IR, most likely). Each one on is kept in
-// the state file, so a light is put back after a crash too; and put back when the bridge stops. Its light is a mode, not a switch: on
-// only at night (the camera's own night), and when it's in that mode, it stays on all night
+// what's on for a while, of ours, and then undone: a camera's white light (put back to the mode it was in: its IR, most likely) and a
+// recording (stopped). Each is kept in the state file, so it's undone after a crash too; and undone when the bridge stops; and a
+// camera that can't be reached then is tried again, until it is. Its light is a mode, not a switch: on only at night (the camera's
+// own night), and when it's in that mode, it stays on all night; a manual recording goes on until it's stopped
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
-const lit = {}; // camera -> {restore, since, until, timer}: a light on, of ours
+const held = { light: {}, record: {} }; // kind -> camera -> {since, until, restore (light: its mode before), timer}
 
-const litView = (name) => (lit[name] ? { since: lit[name].since, until: lit[name].until, restore: lit[name].restore } : null);
+const heldView = (kind, name) => {
+    const h = held[kind][name];
+    return h ? { since: h.since, until: h.until, ...(h.restore ? { restore: h.restore } : {}) } : null;
+};
 
 let stateWarned = false;
-function litSave() {
+function heldSave() {
     if (!STATE_FILE) return;
+    const all = Object.fromEntries(
+        Object.keys(held).map((kind) => [kind, Object.fromEntries(Object.keys(held[kind]).map((name) => [name, heldView(kind, name)]))])
+    );
     try {
-        fs.writeFileSync(STATE_FILE, JSON.stringify(Object.fromEntries(Object.keys(lit).map((name) => [name, litView(name)]))) + '\n');
+        fs.writeFileSync(STATE_FILE, JSON.stringify(all) + '\n');
         stateWarned = false;
     } catch (e) {
-        if (!stateWarned) console.error(`light: the state file '${STATE_FILE}' couldn't be kept (a light on would stay on after a crash): ${e.message}`);
+        if (!stateWarned) console.error(`state: '${STATE_FILE}' couldn't be kept (a light or recording on would stay on after a crash): ${e.message}`);
         stateWarned = true;
     }
 }
 
-function litLoad() {
+function heldLoad() {
     if (!STATE_FILE || !fs.existsSync(STATE_FILE)) return;
     try {
-        for (const [name, held] of Object.entries(JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {}))
-            if (cameras[name] && held && held.restore) {
-                lit[name] = { restore: held.restore, since: held.since, until: held.until };
-                console.log(
-                    `light: ${name}: on when the bridge last stopped, to be put back to ${held.restore} ${held.until > now() ? `at ${new Date(held.until * 1000).toISOString()}` : 'now'}`
-                );
-                litLater(name);
-            }
+        const all = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) || {};
+        for (const kind of Object.keys(held))
+            for (const [name, h] of Object.entries(all[kind] || {}))
+                if (cameras[name] && h && h.until && (kind !== 'light' || h.restore)) {
+                    held[kind][name] = { since: h.since, until: h.until, ...(h.restore ? { restore: h.restore } : {}) };
+                    console.log(
+                        `${kind}: ${name}: on when the bridge last stopped, to be ${UNDO[kind].what(h)} ${h.until > now() ? `at ${new Date(h.until * 1000).toISOString()}` : 'now'}`
+                    );
+                    heldLater(kind, name);
+                }
     } catch (e) {
-        console.error(`light: the state file '${STATE_FILE}' couldn't be read: ${e.message}`);
+        console.error(`state: '${STATE_FILE}' couldn't be read: ${e.message}`);
+    }
+}
+
+// the camera's record, as it is now, published again (once it's been read: until then, the first read has it)
+function cameraShow(name) {
+    const cam = cameras[name];
+    if (!cam.online) return;
+    if (cam.light) cam.light.on = heldView('light', name);
+    if (cam.record) cam.record.on = heldView('record', name);
+    cam.ts = now();
+    publish(`cameras/${name}`, cam, true);
+}
+
+function heldLater(kind, name) {
+    const h = held[kind][name];
+    clearTimeout(h.timer);
+    h.timer = setTimeout(() => heldBack(kind, name, 'its time').catch(() => {}), Math.max(h.until - now(), 0) * 1000);
+}
+
+// each kind: what undoing it is (said), and doing it - its result: {said, ...what the request answers}
+const UNDO = {
+    light: {
+        what: (h) => `put back to ${h.restore}`,
+        run: async (cam, h) => {
+            const was = await lightMode(cam, h.restore, WHITE);
+            const mode = was === WHITE ? h.restore : was;
+            if (cam.light) cam.light.mode = mode;
+            return { said: was === WHITE ? `put back to ${h.restore}` : `left as it is: ${was}, not white since`, mode };
+        },
+    },
+    record: {
+        what: () => 'stopped',
+        run: async (cam) => {
+            await recordControl(cam, 'stop');
+            return { said: 'stopped' };
+        },
+    },
+};
+
+// one of ours undone: a light put back, unless it's been changed since (it's no longer white: left as it is); a recording stopped. If
+// the camera can't be reached, tried again, until it is
+async function heldBack(kind, name, why) {
+    const h = held[kind][name];
+    if (!h) return null;
+    clearTimeout(h.timer);
+    try {
+        const result = await serial(name, () => UNDO[kind].run(cameras[name], h));
+        delete held[kind][name];
+        heldSave();
+        const on = now() - h.since;
+        console.log(`${kind}: ${name}: ${result.said} (${why}), on ${on < 120 ? `${on}s` : `${Math.round(on / 60)} min`}`);
+        cameraShow(name);
+        return result;
+    } catch (e) {
+        console.error(`${kind}: ${name}: couldn't be ${UNDO[kind].what(h)} (${why}): ${e.message} - again in ${BACK_RETRY}s`);
+        h.timer = setTimeout(() => heldBack(kind, name, 'again').catch(() => {}), BACK_RETRY * 1000);
+        throw e;
     }
 }
 
@@ -312,42 +392,11 @@ async function lightMode(cam, mode, from) {
     return was;
 }
 
-// the camera's record, its light as it is now, published again (once it's been read: until then, the first read has it)
-function lightShow(name, mode) {
-    const cam = cameras[name];
-    if (!cam.light) return;
-    Object.assign(cam.light, mode ? { mode } : {}, { on: litView(name) });
-    cam.ts = now();
-    publish(`cameras/${name}`, cam, true);
-}
-
-function litLater(name) {
-    const held = lit[name];
-    clearTimeout(held.timer);
-    held.timer = setTimeout(() => lightBack(name, 'its time').catch(() => {}), Math.max(held.until - now(), 0) * 1000);
-}
-
-// a light of ours put back to the mode it was in - unless it's been changed since (it's no longer white): left as it is. If the camera
-// can't be reached, tried again, until it is
-async function lightBack(name, why) {
-    const held = lit[name];
-    if (!held) return null;
-    clearTimeout(held.timer);
-    try {
-        const was = await serial(name, () => lightMode(cameras[name], held.restore, WHITE));
-        delete lit[name];
-        litSave();
-        const mode = was === WHITE ? held.restore : was;
-        console.log(
-            `light: ${name}: ${was === WHITE ? `put back to ${held.restore}` : `left as it is: ${was}, not white since`} (${why}), on ${Math.round((now() - held.since) / 60)} min`
-        );
-        lightShow(name, mode);
-        return mode;
-    } catch (e) {
-        console.error(`light: ${name}: couldn't be put back to ${held.restore} (${why}): ${e.message} - again in ${LIGHT_RETRY}s`);
-        held.timer = setTimeout(() => lightBack(name, 'again').catch(() => {}), LIGHT_RETRY * 1000);
-        throw e;
-    }
+// a manual recording started or stopped, on the card: as the event recordings, to the main stream's track (and so fetched by annkepull)
+async function recordControl(cam, what) {
+    const put = await isapi(cam.host, 'PUT', `${RECORD}/${what}/tracks/${RECORD_TRACK}`);
+    if (put.status !== 200 || tag(put.body, 'statusCode') !== '1')
+        throw new RequestError(`${cam.camera}: the camera refused to ${what} recording: ${reason(put)}`);
 }
 
 // -----------------------------------------------------------------------------------------------------------------------------------------
@@ -412,37 +461,80 @@ function onOff(value) {
     throw new RequestError(`on: true or false (on, off), not '${value}'`);
 }
 
+// a count of something, if it's given: a number from min to max; else its default
+function count(r, key, fallback, max, min = 1) {
+    if (r[key] === undefined || r[key] === null || r[key] === '') return fallback;
+    const n = Number(r[key]);
+    if (!Number.isFinite(n) || n < min || n > max) throw new RequestError(`${key}: ${min} to ${max}, not '${r[key]}'`);
+    return n;
+}
+
+function online(cam) {
+    if (!cam.online) throw new RequestError(`${cam.camera} is offline${cam.error ? `: ${cam.error}` : ''}`);
+}
+
 // on: white, for its minutes (again while it's on: its minutes from now), then put back; off: put back now
 async function opLight(r) {
     const cam = cameraFind(r, (c) => c.light?.white, 'a white light');
     const on = onOff(r.on);
-    let minutes = LIGHT_MINUTES;
-    if (r.minutes !== undefined && r.minutes !== null && r.minutes !== '') {
-        minutes = Number(r.minutes);
-        if (!Number.isFinite(minutes) || minutes < 1 || minutes > LIGHT_MINUTES_MAX)
-            throw new RequestError(`minutes: 1 to ${LIGHT_MINUTES_MAX}, not '${r.minutes}'`);
-    }
-    if (!cam.online) throw new RequestError(`${cam.camera} is offline${cam.error ? `: ${cam.error}` : ''}`);
+    const minutes = count(r, 'minutes', LIGHT_MINUTES, LIGHT_MINUTES_MAX);
+    online(cam);
     if (!cam.light?.white) throw new RequestError(`${cam.camera} has no white light`);
     const name = cam.camera;
+    const lit = held.light;
     if (!on) {
-        if (lit[name]) return { camera: name, on: false, mode: await lightBack(name, 'requested'), ts: now() };
+        if (lit[name]) return { camera: name, on: false, mode: (await heldBack('light', name, 'requested')).mode, ts: now() };
         const was = (await serial(name, () => lightRead(cam))).mode;
         if (was === WHITE) throw new RequestError(`${name}: its white light is its own setting, not one of ours: change it on the camera`);
         return { camera: name, on: false, mode: was, ts: now() };
     }
     const was = await serial(name, () => lightMode(cam, WHITE));
+    cam.light.mode = WHITE;
     if (!lit[name] && was === WHITE) {
-        lightShow(name, WHITE);
+        cameraShow(name);
         return { camera: name, on: true, until: null, mode: WHITE, note: 'already white: its own setting, left as it is', ts: now() };
     }
     const until = now() + Math.round(minutes * 60);
     lit[name] = lit[name] ? Object.assign(lit[name], { until }) : { restore: was, since: now(), until };
-    litSave();
-    litLater(name);
-    lightShow(name, WHITE);
+    heldSave();
+    heldLater('light', name);
+    cameraShow(name);
     console.log(`light: ${name}: white for ${minutes} min, then back to ${lit[name].restore}`);
     return { camera: name, on: true, until, restore: lit[name].restore, ts: now() };
+}
+
+// on: a recording started, for its seconds, then stopped (again while it's on: its seconds from now - but never longer, all told, than
+// the most); off: stopped now (one not ours too: a manual recording started in the app)
+async function opRecord(r) {
+    const cam = cameraFind(r, (c) => c.record, 'a card');
+    const on = onOff(r.on);
+    const seconds = Math.round(count(r, 'seconds', RECORD_SECONDS, RECORD_SECONDS_MAX));
+    online(cam);
+    if (!cam.record) throw new RequestError(`${cam.camera} can't record: ${cam.card ? `its card is ${cam.card.status}` : 'no card'}`);
+    const name = cam.camera;
+    const recording = held.record;
+    if (!on) {
+        if (recording[name]) {
+            const since = recording[name].since;
+            await heldBack('record', name, 'requested');
+            return { camera: name, on: false, since, seconds: now() - since, ts: now() };
+        }
+        await serial(name, () => recordControl(cam, 'stop'));
+        return { camera: name, on: false, note: 'none of ours on: stopped anyway', ts: now() };
+    }
+    if (recording[name]) {
+        const until = Math.min(now() + seconds, recording[name].since + RECORD_SECONDS_MAX);
+        recording[name].until = until;
+        console.log(`record: ${name}: on until ${new Date(until * 1000).toISOString()} (asked again)`);
+    } else {
+        await serial(name, () => recordControl(cam, 'start'));
+        recording[name] = { since: now(), until: now() + seconds };
+        console.log(`record: ${name}: started, for ${seconds}s`);
+    }
+    heldSave();
+    heldLater('record', name);
+    cameraShow(name);
+    return { camera: name, on: true, since: recording[name].since, until: recording[name].until, ts: now() };
 }
 
 const requests = new Requests({
@@ -458,7 +550,9 @@ const requests = new Requests({
                     ok: c.online,
                     host: c.host,
                     alarm: Boolean(c.alarm),
-                    light: c.light ? (lit[c.camera] ? 'on' : c.light.white ? 'white' : 'ir') : null,
+                    light: c.light ? (held.light[c.camera] ? 'on' : c.light.white ? 'white' : 'ir') : null,
+                    card: c.card ? c.card.status : null,
+                    recording: Boolean(held.record[c.camera]),
                     checked: c.ts,
                     ...(c.error ? { error: c.error } : {}),
                 },
@@ -478,13 +572,26 @@ const requests = new Requests({
             write: true,
             run: opLight,
         },
+        record: {
+            args: `camera (left out: the one with a card), on (true or false; left out: true), seconds (1 to ${RECORD_SECONDS_MAX}; left out: ${RECORD_SECONDS})`,
+            help: `a recording, to the camera's card: started, for its seconds (${RECORD_SECONDS_MAX / 60} min at the most, all told), then stopped; off, stopped now`,
+            write: true,
+            run: opRecord,
+        },
         refresh: {
             args: '',
             help: 'each camera read afresh, and published',
             run: async () => {
                 await camerasRefresh('requested');
                 return {
-                    cameras: Object.values(cameras).map((c) => ({ camera: c.camera, online: c.online, alarm: Boolean(c.alarm), light: c.light || null })),
+                    cameras: Object.values(cameras).map((c) => ({
+                        camera: c.camera,
+                        online: c.online,
+                        alarm: Boolean(c.alarm),
+                        light: c.light || null,
+                        card: c.card || null,
+                        record: c.record || null,
+                    })),
                 };
             },
         },
@@ -538,13 +645,14 @@ for (const signal of ['SIGTERM', 'SIGINT'])
         stopping = true;
         console.log('stopping');
         clearTimeout(refreshTimer);
-        // each light of ours put back first (one that can't be stays in the state file, for the next start)
-        Promise.all(Object.keys(lit).map((name) => lightBack(name, 'stopping').catch(() => clearTimeout(lit[name]?.timer)))).finally(() =>
+        // each light of ours put back first, each recording stopped (one that can't be stays in the state file, for the next start)
+        const all = Object.keys(held).flatMap((kind) => Object.keys(held[kind]).map((name) => [kind, name]));
+        Promise.all(all.map(([kind, name]) => heldBack(kind, name, 'stopping').catch(() => clearTimeout(held[kind][name]?.timer)))).finally(() =>
             client.publish(`${TOPIC}/status`, 'offline', { retain: true }, () => client.end(false, () => process.exit(0)))
         );
         setTimeout(() => process.exit(0), (ISAPI_TIMEOUT * 2 + 5) * 1000);
     });
 
 console.log(`annkemqtt: cameras ${CAMERAS.map((c) => `${c.name} (${c.host})`).join(', ')}, to ${MQTT_SERVER} ${TOPIC}/#, refreshed every ${REFRESH}s`);
-litLoad();
+heldLoad();
 camerasRefresh('start').finally(refreshLater);

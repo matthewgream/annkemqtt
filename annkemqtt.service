@@ -1,0 +1,16 @@
+[Unit]
+Description=annkemqtt - the Annke cameras over MQTT and back: their alarm, on request
+After=network-online.target mosquitto.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/annkemqtt
+ExecStart=/usr/bin/node /opt/annkemqtt/annkemqtt.js --config /etc/default/annkemqtt
+Restart=always
+RestartSec=10
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

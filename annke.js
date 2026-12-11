@@ -1,0 +1,106 @@
+#!/usr/bin/env node
+
+// -----------------------------------------------------------------------------------------------------------------------------------------
+// annke: the Annke cameras, through annkemqtt - a huustool tool, and on its own: ./annke.js <command>.
+//
+//   annke [status]                    the bridge, and each camera: online, its model, whether it has an alarm
+//   annke state                       each camera, and its alarm's sounds
+//   annke sounds [camera]             a camera's alarm sounds: id, label, type (warning or prompt), what it says
+//   annke alarm [camera] [sound]      sound it (a sound by id or label; left out, the camera's own; the camera left out: the one with
+//                                     a speaker)
+// -----------------------------------------------------------------------------------------------------------------------------------------
+
+'use strict';
+
+const PREFIX = 'annke';
+
+async function cameras(ctx) {
+    return [...(await ctx.snapshot([`${PREFIX}/cameras/+`])).values()].map((m) => m.value).filter((v) => v && typeof v === 'object');
+}
+
+async function status(ctx) {
+    const [{ checks }, all] = await Promise.all([ctx.bridgeStatus(module.exports), cameras(ctx)]);
+    if (!all.length) checks.push({ what: 'cameras', level: 'off', text: `nothing on ${PREFIX}/cameras/+` });
+    for (const c of all)
+        checks.push({
+            what: c.camera,
+            level: c.online ? 'ok' : 'bad',
+            text: `${c.online ? `online, ${c.model}, ${c.alarm ? `alarm: ${c.alarm.sounds.length} sounds` : 'no alarm'}` : `offline: ${c.error || '?'}`} (${ctx.fmt.since(c.ts)})`,
+        });
+    return checks;
+}
+
+// the words: [camera] [sound] - a camera named first if it's one of them, else the sound alone
+function alarmArgs(words, names) {
+    const args = {};
+    if (words.length && names.includes(words[0])) args.camera = words.shift();
+    if (words.length) args.sound = words.join(' ');
+    return args;
+}
+
+module.exports = {
+    name: 'annke',
+    title: 'the Annke cameras',
+    order: 85,
+    bridge: { prefix: PREFIX, name: 'annkemqtt', host: 'workshop', requests: true },
+    topics: [`${PREFIX}/#`],
+    status,
+    commands: {
+        state: {
+            help: 'each camera, and its alarm',
+            run: cameras,
+            show: (ctx, all) =>
+                ctx.table(
+                    [
+                        { title: 'camera' },
+                        { title: 'host' },
+                        { title: 'online' },
+                        { title: 'model' },
+                        { title: 'firmware' },
+                        { title: 'alarm' },
+                        { title: 'as of' },
+                    ],
+                    all.map((c) => [
+                        c.camera,
+                        c.host,
+                        c.online ? ctx.level('ok', 'yes') : ctx.level('bad', `no: ${c.error || '?'}`),
+                        c.model || '-',
+                        c.firmware || '-',
+                        c.alarm ? `${c.alarm.sounds.length} sounds, its own ${c.alarm.sound} x${c.alarm.times}` : '-',
+                        ctx.fmt.since(c.ts),
+                    ])
+                ),
+        },
+        sounds: {
+            help: "a camera's alarm sounds (the camera left out: the one with a speaker)",
+            usage: '[camera]',
+            run: async (ctx, words) => {
+                const all = (await cameras(ctx)).filter((c) => c.alarm && (!words.length || c.camera === words[0]));
+                if (!all.length) throw new Error(words.length ? `no camera '${words[0]}' with an alarm` : 'no camera with an alarm');
+                return all.map((c) => ({ camera: c.camera, own: c.alarm.sound, times: c.alarm.times, sounds: c.alarm.sounds }));
+            },
+            show: (ctx, all) => {
+                for (const c of all) {
+                    ctx.print(`${ctx.C.bold}${c.camera}${ctx.C.reset}  ${ctx.C.dim}its own: ${c.own}, ${c.times} times${ctx.C.reset}`);
+                    ctx.table(
+                        [{ title: 'id', align: 'right' }, { title: 'label' }, { title: 'type' }, { title: 'the camera calls it' }],
+                        c.sounds.map((s) => [String(s.id), s.id === c.own ? ctx.level('ok', s.label || '-') : s.label || '-', s.type, s.name]),
+                        { indent: '  ' }
+                    );
+                }
+            },
+        },
+        alarm: {
+            help: "sound it: a sound by id or label (left out, the camera's own; the camera left out: the one with a speaker)",
+            usage: '[camera] [sound]',
+            write: true,
+            run: async (ctx, words) => {
+                const names = (await cameras(ctx)).map((c) => c.camera);
+                return ctx.request(PREFIX, 'alarm', alarmArgs([...words], names), { timeout: 20000 });
+            },
+            show: (ctx, r) => ctx.print(`${r.camera}: sounded ${r.sound.id} ${r.sound.label || ''} (${r.sound.name})`),
+        },
+    },
+};
+
+if (require.main === module) require('./include/huustool-lib.js').standalone(module.exports);

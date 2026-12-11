@@ -1,0 +1,11 @@
+{
+    "name": "annkemqtt",
+    "version": "1.0.0",
+    "description": "The Annke cameras over MQTT and back: their alarm (siren, spoken warnings, a prompt tone), on request",
+    "main": "annkemqtt.js",
+    "private": true,
+    "license": "CC-BY-NC-SA-4.0",
+    "dependencies": {
+        "mqtt": "^5.16.1"
+    }
+}

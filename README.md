@@ -1,0 +1,122 @@
+# annkemqtt
+
+The house's Annke cameras over MQTT, and back. For now, one thing: their **alarm**. A camera with a speaker (here, wide) sounds one
+of its alarm sounds — a siren, a spoken warning, a prompt tone (a tinkle) — on request, as the Test button in the camera's web page and app
+does. Each camera's state is published, retained: whether it's online, its model, and the sounds it has, labelled.
+
+One of a small family of single-purpose bridges (plejdtomqtt, yaletomqtt, evoaira100sg3tomqtt, ...) that share a config convention
+and the house's request protocol, huustool's (`/opt/huusmon/HUUSTOOL.md`). Beside the other Annke tools: annkepull (the cameras'
+clips, from their SD cards), annkescan (what's in them), annkeserv.
+
+## How it works
+
+The cameras run Hikvision's firmware, so this is over ISAPI, with digest auth (through curl: the login on its stdin, never in the
+process list):
+
+1. at start, every `refresh` seconds on the clock (by default 00:00 and 12:00 UTC), and on request, each camera is read: its model
+   and firmware (`/ISAPI/System/deviceInfo`), and, if it has a speaker, its sounds and the one it sounds on its own events
+   (`/ISAPI/Event/triggers/notifications/AudioAlarm/capabilities`, `…/AudioAlarm`); published retained, and the status said again;
+2. an alarm request sounds a sound: `PUT /ISAPI/Event/triggers/notifications/AudioAlarm/<sound>/test?format=json`, no body — the
+   call the Test button makes (found in the camera's web page). The number picks the sound, whichever the camera's own is, and the
+   camera's settings aren't touched. One request at a time per camera.
+
+## Sounds
+
+As wide (an Annke C800 I91ET, firmware V5.8.10) has them. The app shows them as two types: **Warning** (Siren, and the spoken ones)
+and **Prompt** (one fixed tone). The labels were given by ear; a sound the bridge doesn't know gets its name as a label.
+
+| id | label | type | the camera calls it |
+|---|---|---|---|
+| 1 | `siren` | warning | Siren |
+| 2 | `restricted_area` | warning | Warning,this is a restricted area |
+| 3 | `restricted_area_keep_away` | warning | Warning,this is a restricted area,please keep away |
+| 4 | `no_parking_zone` | warning | Warning,this is a no-parking zone |
+| 5 | `no_parking_zone_keep_away` | warning | Warning,this is a no-parking zone,please keep away |
+| 6 | `area_under_surveillance_attention` | warning | Attention please.The area is under surveillance |
+| 7 | `area_under_surveillance_welcome` | warning | Welcome,Please notice that the area is under surveillance |
+| 8 | `welcome` | warning | Welcome |
+| 9 | `please_keep_away_danger` | warning | Danger!Please keep away |
+| 10 | `please_keep_away_danger_siren` | warning | (Siren)&Danger,please keep away |
+| 11 | `warning_klaxxon` | warning | Audio Warning |
+| 12 | `tinkle` | prompt | Beep Sound |
+
+The camera also takes one uploaded sound of its own (custom, up to 256 KB); not used here yet.
+
+## MQTT
+
+| topic | retained | |
+|---|---|---|
+| `annke/status` | yes | `online` or `offline` (its will); again each `refresh` |
+| `annke/cameras/<name>` | yes | each camera — see below |
+| `annke/request` | — | requests to it — see below |
+| `annke/response` | no | each request's answer |
+
+```
+annke/cameras/wide   {"camera":"wide","host":"webcam-wide.local","online":true,"model":"I91ET","firmware":"V5.8.10 build 250429",
+                      "alarm":{"sounds":[{"id":1,"label":"siren","name":"Siren","type":"warning"},…],"sound":1,"times":5},"ts":…}
+annke/cameras/front  {"camera":"front",…,"online":true,"model":"C800-I91DM",…,"alarm":null,"ts":…}             no speaker
+annke/cameras/side   {"camera":"side",…,"online":false,"error":"…","ts":…}                                       can't be read
+```
+
+`alarm.sound` is the one the camera sounds on its own events (`"custom"`: an uploaded one), `alarm.times` how many times it does.
+
+Requests, the huustool protocol: `{"id":…,"op":…,…}` on `annke/request`, answered on `annke/response` with the same `id`:
+
+```
+mosquitto_pub -t annke/request -m '{"id":"a1","op":"alarm","camera":"wide","sound":"siren"}'
+mosquitto_pub -t annke/request -m '{"id":"a2","op":"alarm","sound":2}'            the camera with a speaker (there's one)
+mosquitto_pub -t annke/request -m '{"id":"a3","op":"alarm"}'                      and its own sound
+mosquitto_pub -t annke/request -m '{"id":"r1","op":"refresh"}'                    each camera read afresh, and published
+
+annke/response  {"id":"a1","op":"alarm","ok":true,"result":{"camera":"wide","sound":{"id":1,"label":"siren","name":"Siren"},"ts":…},"ts":…}
+annke/response  {"id":"a2","op":"alarm","ok":false,"error":"no sound 'x' on wide (1 siren, 2 restricted_area, …)","ts":…}
+```
+
+`sound` is an id, a label, or the camera's name for it (whole, or a word in only one: `"beep"`); left out, the camera's own.
+`camera` left out: the one camera with a speaker. And `ping` (the bridge, its cameras), `describe` (its ops). Each alarm is logged.
+
+`requests=read` refuses the alarm (the bridge still answers ping, describe and refresh); `requests=none` takes no requests.
+
+On the command line, through huustool (`huustool annke …`) or on its own (`./annke.js …`):
+
+    annke                         the bridge, and each camera
+    annke state                   each camera, and its alarm
+    annke sounds [camera]         its sounds: id, label, type, the camera's name
+    annke alarm [camera] [sound]  sound it
+
+## Build and install
+
+Node 22 or newer and npm (the one dependency is `mqtt`), and curl.
+
+    make                    # npm ci
+    make test               # run against the local .cfg, with debug
+    make lint               # node --check
+    make format             # prettier
+
+**Host-specific config convention:** the Makefile installs `annkemqtt.<hostname>.cfg` if it exists, otherwise the generic
+`annkemqtt.cfg`. A host config holds the cameras' login, so it's in `.gitignore` and installed root-only.
+
+    make install            # config  -> /etc/default/annkemqtt (mode 600)
+                            # unit    -> annkemqtt.service (enabled, restarted), running from this directory
+                            # tool    -> /usr/local/lib/huustool/annke.js (huustool's)
+    make restart
+
+## Configuration
+
+A `key=value` config file (`--config <file>`, default `annkemqtt.cfg`); each key is also a `--key value` flag.
+
+| key | default | |
+|---|---|---|
+| `mqtt-server` | `mqtt://localhost` | broker URL |
+| `mqtt-client` | `annkemqtt` | client id (prefix) |
+| `mqtt-topic` | `annke` | the topics' prefix |
+| `mqtt-username`, `mqtt-password` | | the broker's login, if it has one |
+| `camera-<name>` | | each camera: its host (name or address) |
+| `username`, `password` | | the cameras' login (an ISAPI user) |
+| `requests` | `all` | `all`: every op; `read`: the alarm refused; `none`: no requests taken |
+| `refresh` | `43200` | seconds between the cameras read afresh and the status said again (on the clock; min 60) |
+| `debug` | `false` | log each camera at each read, and every request |
+
+## License
+
+CC BY-NC-SA 4.0 — see [LICENSE](LICENSE).

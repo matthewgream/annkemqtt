@@ -4,9 +4,21 @@ The house's Annke cameras over MQTT, and back. For now, one thing: their **alarm
 of its alarm sounds — a siren, a spoken warning, a prompt tone (a tinkle) — on request, as the Test button in the camera's web page and app
 does. Each camera's state is published, retained: whether it's online, its model, and the sounds it has, labelled.
 
-One of a small family of single-purpose bridges (plejdtomqtt, yaletomqtt, evoaira100sg3tomqtt, ...) that share a config convention
-and the house's request protocol, huustool's (`/opt/huusmon/HUUSTOOL.md`). Beside the other Annke tools: annkepull (the cameras'
-clips, from their SD cards), annkescan (what's in them), annkeserv.
+One of four tools for a house's Annke cameras: three keep an archive of their clips, each working on what the one before
+left, and one drives the cameras themselves:
+
+| | |
+|---|---|
+| [annkepull](https://github.com/matthewgream/annkepull) | fetches the event clips from the cameras' SD cards into the archive, every 2 hours by day, 4 by night; and keeps each camera's settings, a snapshot when they change (annkeconf) |
+| [annkescan](https://github.com/matthewgream/annkescan) | flags the people, animals and vehicles in each clip, with reports to MQTT; and vehicles at the wide camera, as its stills come; and, once they are old, removes the clips with nothing in them (annkeprune) |
+| [annkeserv](https://github.com/matthewgream/annkeserv) | browses the archive over HTTP, with what annkescan found |
+| **annkemqtt** | the cameras over MQTT, and back: their alarm (a siren, spoken warnings, a prompt tone) sounded on request, for the house console |
+
+The archive's three share nothing but its files (`<archive>/<camera>/<YYYYMMDD>/recording_<...>.mp4`, with annkescan's
+`.json` and `.jpg` beside each clip), and annkemqtt nothing but the cameras, so each runs on its own.
+
+And one of a small family of single-purpose bridges (plejdtomqtt, yaletomqtt, evoaira100sg3tomqtt, ...) that share a config
+convention and the house's request protocol, huustool's.
 
 ## How it works
 

@@ -15,13 +15,13 @@ node_modules: package.json package-lock.json
 clean:
 	rm -rf node_modules
 format:
-	prettier --write $(TARGET).js $(TOOL).js $(CONF)
+	prettier --write $(TARGET) $(TOOL).js $(CONF)
 lint:
-	node --check $(TARGET).js
+	node --check $(TARGET)
 	node --check $(TOOL).js
 	node --check $(CONF)
 test: node_modules
-	node $(TARGET).js --config $(CFG_SRC) --debug true
+	node $(TARGET) --config $(CFG_SRC) --debug true
 .PHONY: all clean format lint test
 
 ##

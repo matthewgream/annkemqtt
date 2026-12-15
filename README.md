@@ -188,7 +188,8 @@ Node 22 or newer and npm (the one dependency is `mqtt`), and curl. annkeconf nee
 `annkemqtt.cfg`. A host config holds the cameras' login, so it's in `.gitignore` and installed root-only.
 
     make install            # config  -> /etc/default/annkemqtt (mode 600)
-                            # unit    -> annkemqtt.service (enabled, restarted), running from this directory
+                            # bridge  -> /usr/local/lib/annkemqtt (with its npm dependency), linked in /usr/local/bin
+                            # unit    -> annkemqtt.service (enabled, restarted): annkemqtt /etc/default/annkemqtt
                             # tool    -> /usr/local/lib/huustool/annke.js (huustool's)
                             # annkeconf -> /usr/local/bin/annkeconf, annkeconf.timer (every 2 hours)
     make restart
@@ -196,7 +197,8 @@ Node 22 or newer and npm (the one dependency is `mqtt`), and curl. annkeconf nee
 
 ## Configuration
 
-A `key=value` config file (`--config <file>`, default `annkemqtt.cfg`); each key is also a `--key value` flag.
+A `key=value` config file (the first argument, default `/etc/default/annkemqtt`); each key is also a `--key value` flag
+after it.
 
 | key | default | |
 |---|---|---|

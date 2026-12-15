@@ -27,7 +27,7 @@
 //                              {"camera","sound":{"id","label","name"},"ts"}; light's: {"camera","on","until","restore"|"mode","ts"};
 //                              record's: {"camera","on","since","until"|"seconds","ts"}
 //
-// Settings: a key=value config file (--config <file>, default annkemqtt.cfg), each also a --key value flag:
+// Settings: a key=value config file (the first argument, default /etc/default/annkemqtt), each also a --key value flag after it:
 //   mqtt-server=mqtt://localhost mqtt-client=annkemqtt mqtt-topic=annke (mqtt-username, mqtt-password: a broker's login, if it has one)
 //   camera-<name>=<host> (each camera), username=, password= (the cameras' login: their ISAPI user)
 //   requests=all|read|none (all: every op; read: the alarm, light and record refused; none: no requests taken)
@@ -43,7 +43,7 @@ const { spawn } = require('child_process');
 const mqtt = require('mqtt');
 const { Requests, RequestError } = require('./include/huustool-bridge.js');
 
-const CONFIG_FILE_DEFAULT = 'annkemqtt.cfg';
+const CONFIG_FILE_DEFAULT = '/etc/default/annkemqtt';
 const ISAPI_TIMEOUT = 15; // seconds, each request to a camera
 const LIGHT = '/ISAPI/Image/channels/1/supplementLight'; // its light at night: irLight, colorVuWhiteLight (white), close, ...
 const WHITE = 'colorVuWhiteLight';
@@ -81,10 +81,12 @@ const labelOf = (name) =>
 // -----------------------------------------------------------------------------------------------------------------------------------------
 
 function configLoad(argv) {
+    // the config file first, as the other annke tools; then any --key value flags
+    const given = argv[2] !== undefined && !argv[2].startsWith('--');
+    const file = given ? argv[2] : CONFIG_FILE_DEFAULT;
     const flags = {};
-    for (let i = 2; i < argv.length; i++)
+    for (let i = given ? 3 : 2; i < argv.length; i++)
         if (argv[i].startsWith('--')) flags[argv[i].slice(2)] = i + 1 < argv.length && !argv[i + 1].startsWith('--') ? argv[++i] : 'true';
-    const file = flags.config || CONFIG_FILE_DEFAULT;
     const config = {};
     try {
         for (const line of fs.readFileSync(file, 'utf8').split('\n')) {
@@ -95,7 +97,6 @@ function configLoad(argv) {
     } catch (e) {
         console.error(`config: could not load '${file}': ${e.message}`);
     }
-    delete flags.config;
     Object.assign(config, flags);
     console.log(
         `config: file='${file}', ` +

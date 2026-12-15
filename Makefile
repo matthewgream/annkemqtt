@@ -21,13 +21,15 @@ lint:
 	node --check $(TOOL).js
 	node --check $(CONF)
 test: node_modules
-	node $(TARGET) --config $(CFG_SRC) --debug true
+	./$(TARGET) $(CFG_SRC) --debug true
 .PHONY: all clean format lint test
 
 ##
 
 DEFAULT_DIR = /etc/default
 SYSTEMD_DIR = /etc/systemd/system
+INSTALL_DIR = /usr/local/bin
+LIB_DIR = /usr/local/lib/$(TARGET)
 define install_systemd_service
 	-systemctl disable $(2) 2>/dev/null || true
 	cp $(1).service $(SYSTEMD_DIR)/$(2).service
@@ -35,6 +37,14 @@ define install_systemd_service
 	systemctl enable $(2)
 	systemctl restart $(2) || echo "Warning: Failed to start $(2)"
 endef
+# the bridge, its include and its npm dependency, in LIB_DIR; run from there (linked in INSTALL_DIR)
+install_target: $(TARGET) include/huustool-bridge.js package.json package-lock.json
+	install -d $(LIB_DIR)/include
+	install -m 755 $(TARGET) $(LIB_DIR)/
+	install -m 644 include/huustool-bridge.js $(LIB_DIR)/include/
+	install -m 644 package.json package-lock.json $(LIB_DIR)/
+	cd $(LIB_DIR) && npm ci --omit=dev --no-audit --no-fund --ignore-scripts
+	ln -sf $(LIB_DIR)/$(TARGET) $(INSTALL_DIR)/$(TARGET)
 install_systemd_service: $(TARGET).service
 	$(call install_systemd_service,$(TARGET),$(TARGET))
 # root only: the config holds the cameras' login
@@ -50,15 +60,15 @@ install_tool: $(TOOL).js
 # annkeconf: the cameras' configurations, a snapshot of each that changed - every 2 hours (its timer), and now: make configs
 CONF = annkeconf
 install_conf: $(CONF) $(CONF).service $(CONF).timer
-	install -m 755 $(CONF) /usr/local/bin/$(CONF)
+	install -m 755 $(CONF) $(INSTALL_DIR)/$(CONF)
 	-systemctl stop $(CONF).timer 2>/dev/null || true
 	install -m 644 $(CONF).service $(SYSTEMD_DIR)/$(CONF).service
 	install -m 644 $(CONF).timer $(SYSTEMD_DIR)/$(CONF).timer
 	systemctl daemon-reload
 	systemctl enable --now $(CONF).timer
 configs:
-	/usr/local/bin/$(CONF) $(DEFAULT_DIR)/$(TARGET)
-install: node_modules install_default install_systemd_service install_tool install_conf
+	$(INSTALL_DIR)/$(CONF) $(DEFAULT_DIR)/$(TARGET)
+install: node_modules install_target install_default install_systemd_service install_tool install_conf
 restart:
 	systemctl restart $(TARGET)
-.PHONY: install install_default install_systemd_service install_tool install_conf configs restart
+.PHONY: install install_target install_default install_systemd_service install_tool install_conf configs restart

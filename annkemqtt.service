@@ -1,13 +1,13 @@
 [Unit]
 Description=annkemqtt - the Annke cameras over MQTT and back: their alarm, light and recording, on request
+Documentation=file:/opt/annkemqtt/README.md
 After=network-online.target mosquitto.service
 Wants=network-online.target
 
 [Service]
 Type=simple
-WorkingDirectory=/opt/annkemqtt
 StateDirectory=annkemqtt
-ExecStart=/opt/annkemqtt/annkemqtt --config /etc/default/annkemqtt
+ExecStart=/usr/local/bin/annkemqtt /etc/default/annkemqtt
 Restart=always
 RestartSec=10
 # the bridge alone told to stop: its curls left to finish, so it can put each light back and stop each recording before it goes
